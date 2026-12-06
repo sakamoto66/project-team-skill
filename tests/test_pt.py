@@ -318,6 +318,50 @@ class PaneRoles(unittest.TestCase):
                     with pt.role_lock(root, "team:abc-leader"):
                         pass
 
+    def test_group_lock_serializes_concurrent_state_updates(self):
+        import threading, time as _time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pt.groups_dir(root).mkdir(parents=True, exist_ok=True)
+            state = {
+                "group": "abc", "mission": "m", "status": "working", "created": pt.now(),
+                "goals": [], "note": "", "waiting_on_user": "", "members": {
+                    "abc-leader": {"type": "opencode", "dir": str(root), "model": "", "active": True, "since": pt.now()},
+                },
+                "workdir": str(root), "branch": "", "reports": [],
+            }
+            pt.save_group(root, state)
+
+            barrier = threading.Barrier(2)
+            errors = []
+
+            def add_member(name):
+                try:
+                    barrier.wait(timeout=2)
+                    with pt.group_lock(root, "abc"):
+                        current = pt.load_group(root, "abc")
+                        current["members"][name] = {
+                            "type": "opencode", "dir": str(root), "model": "", "active": True, "since": pt.now(),
+                        }
+                        # Widen the window so a missing lock would lose one update.
+                        _time.sleep(0.2)
+                        pt.save_group(root, current)
+                except Exception as e:
+                    errors.append(e)
+
+            t1 = threading.Thread(target=add_member, args=("abc-wk-a",))
+            t2 = threading.Thread(target=add_member, args=("abc-wk-b",))
+            t1.start(); t2.start()
+            t1.join(timeout=5); t2.join(timeout=5)
+
+            self.assertEqual(errors, [])
+            final = pt.load_group(root, "abc")
+            self.assertEqual(
+                sorted(final["members"]),
+                ["abc-leader", "abc-wk-a", "abc-wk-b"],
+            )
+
 
 class OtherKind(Launch):
     """Types outside TYPES are started only when herdr lists the kind."""

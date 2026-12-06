@@ -222,6 +222,18 @@ def role_lock(root, label):
             lock_file.close()
 
 
+@contextlib.contextmanager
+def group_lock(root, group):
+    """Serialize updates to one group's state across pt processes."""
+    lock_dir = data_dir(root) / "pmo" / "group-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_name = hashlib.sha256(group.encode("utf-8")).hexdigest() + ".lock"
+    lock_path = lock_dir / lock_name
+    with lock_path.open("a") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        yield
+
+
 def pane_project_root(pane, label):
     cwd = pane.get("cwd")
     if not cwd:
@@ -565,33 +577,35 @@ def cmd_group_create(args):
     name = f"{g}-leader"
     label = role_label(team, "leader", g)
     with role_lock(root, label):
-        if group_path(root, g).exists():
-            raise Fail(f"group name {g} is already used. Choose another name")
-        if labeled(label, root):
-            raise Fail(f"leader role {label!r} already has a pane; resolve it before creating this group")
-        state = {
-            "group": g, "mission": args.mission, "status": "planning", "created": now(),
-            "goals": [{"text": t, "done": False} for t in args.goal],
-            "note": "", "waiting_on_user": "", "members": {},
-            "workdir": str(root), "branch": "", "reports": [],
-        }
-        if is_git(root) and not args.no_worktree:
-            branch = f"pt/{g}/main"
-            state["workdir"] = str(make_worktree(root, f"{g}/main", branch, args.base))
-            state["branch"] = branch
-        workdir = Path(state["workdir"])
-        ws = herdr("workspace", "create", "--label", f"{g}: {args.mission}"[:60], "--cwd", str(workdir),
-                   "--no-focus")
-        state["workspace"] = ws["workspace"]["workspace_id"]
-        root_pane = ws["root_pane"]["pane_id"]
-        state["members"][name] = member(agent_type, workdir, model, root)
-        save_group(root, state)
+        with group_lock(root, g):
+            if group_path(root, g).exists():
+                raise Fail(f"group name {g} is already used. Choose another name")
+            if labeled(label, root):
+                raise Fail(f"leader role {label!r} already has a pane; resolve it before creating this group")
+            state = {
+                "group": g, "mission": args.mission, "status": "planning", "created": now(),
+                "goals": [{"text": t, "done": False} for t in args.goal],
+                "note": "", "waiting_on_user": "", "members": {},
+                "workdir": str(root), "branch": "", "reports": [],
+            }
+            if is_git(root) and not args.no_worktree:
+                branch = f"pt/{g}/main"
+                state["workdir"] = str(make_worktree(root, f"{g}/main", branch, args.base))
+                state["branch"] = branch
+            workdir = Path(state["workdir"])
+            ws = herdr("workspace", "create", "--label", f"{g}: {args.mission}"[:60], "--cwd", str(workdir),
+                       "--no-focus")
+            state["workspace"] = ws["workspace"]["workspace_id"]
+            root_pane = ws["root_pane"]["pane_id"]
+            state["members"][name] = member(agent_type, workdir, model, root)
+            save_group(root, state)
         try:
             spawn(root, name, agent_type, workdir, root_pane, "v", model,
                   boot_prompt(root, name, "leader", f"group={g}\n{task}"))
         except Fail:
-            herdr("workspace", "close", state["workspace"])
-            group_path(root, g).unlink()
+            with group_lock(root, g):
+                herdr("workspace", "close", state["workspace"])
+                group_path(root, g).unlink(missing_ok=True)
             raise
         leader = labeled(label, root)
         if not leader:
@@ -687,29 +701,31 @@ def cmd_worker(args):
         raise Fail("the request in --task-file is empty")
     label = role_label(team_name(root), f"wk-{args.role}", g)
     with role_lock(root, label):
-        state = load_group(root, g)
-        if state["status"] in FINISHED:
-            raise Fail(f"group {g} is {state['status']}")
-        if state["members"].get(name, {}).get("active"):
-            raise Fail(f"{name} is already running. Add a number suffix")
-        if labeled(label, root):
-            raise Fail(f"worker role {label!r} already has a pane; release it before starting another")
-        agent_type = launch_type(args.type)
-        model = launch_model(agent_type, args.model)
-        workdir = Path(state["workdir"])
-        extra = f"group={g}\n"
-        if args.worktree:
-            if not state["branch"]:
-                raise Fail("this group does not use a worktree")
-            branch = f"pt/{g}/{args.role}"
-            workdir = make_worktree(root, f"{g}/{args.role}", branch, state["branch"])
-            extra += f"branch={branch} (merge into {state['branch']})\n"
-        anchor, split = worker_anchor(root, g, state)
+        with group_lock(root, g):
+            state = load_group(root, g)
+            if state["status"] in FINISHED:
+                raise Fail(f"group {g} is {state['status']}")
+            if state["members"].get(name, {}).get("active"):
+                raise Fail(f"{name} is already running. Add a number suffix")
+            if labeled(label, root):
+                raise Fail(f"worker role {label!r} already has a pane; release it before starting another")
+            agent_type = launch_type(args.type)
+            model = launch_model(agent_type, args.model)
+            workdir = Path(state["workdir"])
+            extra = f"group={g}\n"
+            if args.worktree:
+                if not state["branch"]:
+                    raise Fail("this group does not use a worktree")
+                branch = f"pt/{g}/{args.role}"
+                workdir = make_worktree(root, f"{g}/{args.role}", branch, state["branch"])
+                extra += f"branch={branch} (merge into {state['branch']})\n"
+            anchor, split = worker_anchor(root, g, state)
         spawn(root, name, agent_type, workdir, anchor, split, model,
               boot_prompt(root, name, "worker", extra + task))
-        state = load_group(root, g)
-        state["members"][name] = member(agent_type, workdir, model, root)
-        save_group(root, state)
+        with group_lock(root, g):
+            state = load_group(root, g)
+            state["members"][name] = member(agent_type, workdir, model, root)
+            save_group(root, state)
         # A non-unique or unverified label must not be used as an anchor later.
         labeled(label, root)
         try:
@@ -740,15 +756,17 @@ def cmd_release(args):
     if not label:
         raise Fail(f"{name} is not a valid member role")
     with role_lock(root, label):
-        state = load_group(root, args.group)
-        if name not in state["members"]:
-            raise Fail(f"{name} is not a member")
+        with group_lock(root, args.group):
+            state = load_group(root, args.group)
+            if name not in state["members"]:
+                raise Fail(f"{name} is not a member")
         ok = despawn(root, f"{args.group}-leader", name, args.force)
         if not ok and labeled(label, root):
             raise Fail(f"could not stop {name}. Check that it is idle; use --force if needed")
-        state = load_group(root, args.group)
-        state["members"][name]["active"] = False
-        save_group(root, state)
+        with group_lock(root, args.group):
+            state = load_group(root, args.group)
+            state["members"][name]["active"] = False
+            save_group(root, state)
     print(f"stopped {name} (the worktree and branch remain)")
 
 
@@ -766,70 +784,85 @@ def dirty_dirs(state):
 def cmd_close(args):
     require_herdr()
     root = project_root()
-    state = load_group(root, args.group)
-    if not args.force:
-        if state["status"] not in FINISHED:
-            raise Fail(f"status is {state['status']}. Set it to done or aborted before closing")
-        # A shared workdir (no worktree) holds the user's own changes too.
-        dirty = dirty_dirs(state) if state["branch"] else []
-        if dirty:
-            raise Fail("there are uncommitted changes:\n" + "\n".join(dirty))
+    with group_lock(root, args.group):
+        state = load_group(root, args.group)
+        if not args.force:
+            if state["status"] not in FINISHED:
+                raise Fail(f"status is {state['status']}. Set it to done or aborted before closing")
+            # A shared workdir (no worktree) holds the user's own changes too.
+            dirty = dirty_dirs(state) if state["branch"] else []
+            if dirty:
+                raise Fail("there are uncommitted changes:\n" + "\n".join(dirty))
     left = []
     # Workers first, the leader last.
-    for name in sorted(state["members"], key=lambda n: n.endswith("-leader")):
-        if state["members"][name]["active"]:
-            label = group_member_label(team_name(root), args.group, name)
-            if not label:
+    with group_lock(root, args.group):
+        state = load_group(root, args.group)
+        names = sorted(state["members"], key=lambda n: n.endswith("-leader"))
+    for name in names:
+        with group_lock(root, args.group):
+            state = load_group(root, args.group)
+            active = state["members"].get(name, {}).get("active")
+        if not active:
+            continue
+        label = group_member_label(team_name(root), args.group, name)
+        if not label:
+            left.append(name)
+            continue
+        with role_lock(root, label):
+            # A member whose pane is already gone cannot block the close.
+            if despawn(root, "pm", name, True) or not labeled(label, root):
+                with group_lock(root, args.group):
+                    state = load_group(root, args.group)
+                    if name in state["members"]:
+                        state["members"][name]["active"] = False
+                        save_group(root, state)
+            else:
                 left.append(name)
-                continue
-            with role_lock(root, label):
-                # A member whose pane is already gone cannot block the close.
-                if despawn(root, "pm", name, True) or not labeled(label, root):
-                    state["members"][name]["active"] = False
-                    save_group(root, state)
-                else:
-                    left.append(name)
     if left:
-        save_group(root, state)
         raise Fail("members that cannot be stopped: " + ", ".join(left))
-    ws = state.get("workspace")
+    with group_lock(root, args.group):
+        state = load_group(root, args.group)
+        ws = state.get("workspace")
     if ws and any(w["workspace_id"] == ws for w in herdr("workspace", "list")["workspaces"]):
         herdr("workspace", "close", ws)
-    state["status"] = "closed"
-    save_group(root, state)
+    with group_lock(root, args.group):
+        state = load_group(root, args.group)
+        state["status"] = "closed"
+        save_group(root, state)
     print(f"closed {args.group} (the worktrees and branches remain)")
 
 
 def cmd_state(args):
     root = project_root()
-    state = load_group(root, args.group)
-    if args.status:
-        state["status"] = args.status
-    if args.goal_add:
-        state["goals"] += [{"text": t, "done": False} for t in args.goal_add]
-    for numbers, done in ((args.goal_done, True), (args.goal_undone, False)):
-        for n in numbers or []:
-            if not 1 <= n <= len(state["goals"]):
-                raise Fail(f"goal {n} does not exist")
-            state["goals"][n - 1]["done"] = done
-    if args.note is not None:
-        state["note"] = args.note
-    if args.waiting_user is not None:
-        state["waiting_on_user"] = args.waiting_user
-    if args.report:
-        state["reports"].append(args.report)
-    if args.status == "done":
-        open_goals = [i for i, g in enumerate(state["goals"], 1) if not g["done"]]
-        if open_goals or not state["goals"]:
-            raise Fail(f"cannot set done. Unmet goals: {open_goals or 'no goals set'}")
-    changed = any(
-        v is not None
-        for v in (args.status, args.goal_add, args.goal_done, args.goal_undone, args.note,
-                  args.waiting_user, args.report)
-    )
-    if changed:
-        save_group(root, state)
-    print(json.dumps(state, ensure_ascii=False, indent=2))
+    with group_lock(root, args.group):
+        state = load_group(root, args.group)
+        if args.status:
+            state["status"] = args.status
+        if args.goal_add:
+            state["goals"] += [{"text": t, "done": False} for t in args.goal_add]
+        for numbers, done in ((args.goal_done, True), (args.goal_undone, False)):
+            for n in numbers or []:
+                if not 1 <= n <= len(state["goals"]):
+                    raise Fail(f"goal {n} does not exist")
+                state["goals"][n - 1]["done"] = done
+        if args.note is not None:
+            state["note"] = args.note
+        if args.waiting_user is not None:
+            state["waiting_on_user"] = args.waiting_user
+        if args.report:
+            state["reports"].append(args.report)
+        if args.status == "done":
+            open_goals = [i for i, g in enumerate(state["goals"], 1) if not g["done"]]
+            if open_goals or not state["goals"]:
+                raise Fail(f"cannot set done. Unmet goals: {open_goals or 'no goals set'}")
+        changed = any(
+            v is not None
+            for v in (args.status, args.goal_add, args.goal_done, args.goal_undone, args.note,
+                      args.waiting_user, args.report)
+        )
+        if changed:
+            save_group(root, state)
+        print(json.dumps(state, ensure_ascii=False, indent=2))
 
 
 def cmd_report_path(args):
